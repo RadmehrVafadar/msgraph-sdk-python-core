@@ -47,7 +47,7 @@ Attributes:
     request_options (list): The options for the HTTP requests.
     current_page (PageResult): The current page of items.
     object_type (str): The type of the items in the pages.
-    has_next (bool): Whether there are more pages to fetch.
+    has_next (bool): Whether another page or items left by a pause remain.
 
 Methods:
     __init__(response: Union[T, list, object], request_adapter: RequestAdapter,
@@ -79,7 +79,6 @@ Methods:
         self.current_page = self.convert_to_page(response)
         self.object_type = self.current_page.value[
             0].__class__.__name__ if self.current_page.value else None
-        page = self.current_page
         self._next_link = response.get('odata_next_link', '') if isinstance(
             response, dict
         ) else getattr(response, 'odata_next_link', '')
@@ -87,9 +86,7 @@ Methods:
             response, dict
         ) else getattr(response, '@odata.deltaLink', '')
 
-        if page is not None:
-            self.current_page = page
-            self.has_next = bool(page.odata_next_link)
+        self.has_next = bool(self._next_link)
         self.error_mapping = error_mapping if error_mapping else {}
 
     def set_headers(self, headers: dict) -> HeadersCollection:
@@ -123,15 +120,15 @@ Methods:
     async def iterate(self, callback: Callable) -> None:
         """
         Iterates over the pages and applies a callback function to each item.
-        The iteration stops when there are no more pages or the callback
-         function returns False.
+        Returning False pauses after the current item. If has_next is True
+        on return, call iterate again to resume with the next item.
         Args:
             callback (Callable): The function to apply to each item.
             It should take one argument (the item) and return a boolean.
         """
         while True:
-            keep_iterating = self.enumerate(callback)
-            if not keep_iterating:
+            # An empty page can still have a next link.
+            if not self.enumerate(callback) and self.current_page.value:
                 return
             next_page = await self.next()
             if not next_page:
@@ -227,13 +224,15 @@ Methods:
             bool: False if there are no items in the current page or the
             callback function returns False, True otherwise.
         """
-        keep_iterating = True
+        self._next_link = self.current_page.odata_next_link
+        self.has_next = bool(self._next_link)
         page_items = self.current_page.value
         if not page_items:
             return False
         for i in range(self.pause_index, len(page_items)):
-            keep_iterating = callback(page_items[i]) if callback is not None else True
-            if not keep_iterating:
+            if callback is not None and not callback(page_items[i]):
                 self.pause_index = i + 1
-                break
-        return keep_iterating
+                self.has_next = self.has_next or self.pause_index < len(page_items)
+                return False
+        self.pause_index = len(page_items)
+        return True

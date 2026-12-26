@@ -111,3 +111,62 @@ async def test_iterate():
             await page_iterator.iterate(lambda _: True)
             assert mock_next.call_count == 2
             assert mock_enumerate.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_resume_across_pages():
+    second = 'https://example.org/page/2'
+    third = 'https://example.org/page/3'
+    adapter = Mock()
+    pages = [PageResult(odata_next_link=third, value=[2, 3]), PageResult(value=[4, 5])]
+    adapter.send_async = AsyncMock(side_effect=pages)
+    iterator = PageIterator(PageResult(odata_next_link=second, value=[1]), adapter)
+    seen = []
+
+    def visit(item):
+        seen.append(item)
+        return False
+
+    for item, link in enumerate([second, third, third, None, None], start=1):
+        await iterator.iterate(visit)
+        assert seen == list(range(1, item + 1))
+        assert iterator.next_link == link
+        assert iterator.has_next == (item < 5)
+    assert adapter.send_async.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_resume_after_fetch_failure_does_not_replay_items():
+    first = PageResult(odata_next_link='https://example.org/page/2', value=[1, 2])
+    adapter = Mock()
+    adapter.send_async = AsyncMock(side_effect=[TimeoutError(), PageResult(value=[3, 4])])
+    iterator = PageIterator(first, adapter)
+    seen = []
+
+    def visit(item):
+        seen.append(item)
+        return True
+
+    with pytest.raises(TimeoutError):
+        await iterator.iterate(visit)
+    await iterator.iterate(visit)
+    await iterator.iterate(visit)
+
+    assert seen == [1, 2, 3, 4]
+    assert not iterator.has_next
+    assert adapter.send_async.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_iterate_follows_next_link_on_empty_page():
+    first = PageResult(odata_next_link='https://example.org/page/2', value=[])
+    adapter = Mock()
+    adapter.send_async = AsyncMock(return_value=PageResult(value=[1]))
+    iterator = PageIterator(first, adapter)
+    seen = []
+
+    await iterator.iterate(lambda item: seen.append(item) or True)
+
+    assert seen == [1]
+    assert not iterator.has_next
+    adapter.send_async.assert_awaited_once()
